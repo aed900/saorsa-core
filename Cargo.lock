@@ -2549,6 +2549,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wyz",
+ "zeroize",
 ]
 
 [[package]]

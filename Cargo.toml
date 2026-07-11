@@ -57,6 +57,11 @@ hex = "0.4"
 saorsa-pqc = "0.5"
 rand = "0.8"
 blake3 = "1.6"
+# Secret-key hygiene: zero secret-key bytes on drop (see `IdentityData`).
+# zeroize 1.8 + zeroize_derive are already resolved transitively via the PQC
+# stack; promoting zeroize to a direct dependency makes the `derive` feature
+# and the `::zeroize` path available without adding a new version to the lock.
+zeroize = { version = "1", features = ["derive"] }
 
 # Performance optimization
 parking_lot = "0.12"

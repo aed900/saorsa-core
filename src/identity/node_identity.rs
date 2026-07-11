@@ -30,6 +30,7 @@ use saorsa_pqc::api::sig::{MlDsa, MlDsaVariant};
 use saorsa_pqc::api::traits::Kdf;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // Import PQC types from saorsa_transport via quantum_crypto module
 use crate::quantum_crypto::saorsa_transport_integration::{
@@ -277,12 +278,22 @@ impl NodeIdentity {
     }
 }
 
-/// Serializable identity data for persistence
-#[derive(Serialize, Deserialize)]
+/// Serializable identity data for persistence.
+///
+/// The ML-DSA secret key is held as a `Vec<u8>`, which is `Zeroize`-capable.
+/// Deriving `ZeroizeOnDrop` wipes the secret-key bytes when an `IdentityData`
+/// value is dropped, so plaintext key material does not linger in freed heap
+/// memory (otherwise recoverable via a later core dump, swap, or heap re-use).
+/// This is at-rest / in-memory key hygiene, not a fix for a live protocol flaw.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct IdentityData {
-    /// ML-DSA secret key bytes (4032 bytes for ML-DSA-65)
+    /// ML-DSA secret key bytes (4032 bytes for ML-DSA-65). Zeroized on drop.
     pub secret_key: Vec<u8>,
-    /// ML-DSA public key bytes (1952 bytes for ML-DSA-65)
+    /// ML-DSA public key bytes (1952 bytes for ML-DSA-65). Public material, but
+    /// zeroized on drop uniformly with `secret_key`: the uniform derive avoids a
+    /// `#[zeroize(skip)]` special case (which can emit an `unused_assignments`
+    /// lint under some `zeroize-derive` versions), and wiping a public key is
+    /// harmless.
     pub public_key: Vec<u8>,
 }
 
@@ -330,6 +341,37 @@ impl NodeIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compile-time proof that `IdentityData` implements `ZeroizeOnDrop`, so its
+    /// secret key is guaranteed to be wiped on drop. This is the dependency-free
+    /// equivalent of `static_assertions::assert_impl_all!(IdentityData:
+    /// ZeroizeOnDrop)` (avoids pulling in an extra dev-dependency for one bound).
+    #[test]
+    fn identity_data_is_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<IdentityData>();
+    }
+
+    /// `ZeroizeOnDrop` runs `Zeroize::zeroize` on drop; invoke it directly so the
+    /// wipe is observable without reading freed memory (which would be UB). After
+    /// `zeroize()` a `Vec<u8>` is emptied, so a non-empty secret key proves the
+    /// derive did not wire up the wipe.
+    #[test]
+    fn identity_data_zeroize_clears_secret_key() {
+        let mut data = IdentityData {
+            secret_key: vec![0xAB; 32],
+            public_key: vec![0xCD; 16],
+        };
+        data.zeroize();
+        assert!(
+            data.secret_key.is_empty(),
+            "secret key bytes must be wiped by zeroize"
+        );
+        assert!(
+            data.public_key.is_empty(),
+            "public key bytes are wiped uniformly alongside the secret key"
+        );
+    }
 
     #[test]
     fn test_peer_id_generation() {
