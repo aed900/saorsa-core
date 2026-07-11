@@ -1,0 +1,32 @@
+name: cargo-deny
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, 'rc-*' ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-deny:
+    name: cargo-deny (licenses/bans/sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          # `advisories` is intentionally excluded from this per-PR gate:
+          # it overlaps the existing scheduled `cargo audit`
+          # (.github/workflows/security-audit.yml) and depends on the RustSec
+          # advisory DB, which can turn CI red independently of any code change.
+          # The net-new value cargo-deny adds over cargo-audit is license,
+          # banned/duplicate-dependency, and source-registry enforcement.
+          #
+          # To additionally gate `advisories` here, first land a
+          # `cargo update -p crossbeam-epoch --precise 0.9.20` bump
+          # (RUSTSEC-2026-0204), then append `advisories` to the command below.
+          command: check bans licenses sources

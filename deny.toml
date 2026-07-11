@@ -1,0 +1,88 @@
+# cargo-deny configuration for saorsa-core.
+#
+# This is additive to the existing `cargo audit` job
+# (.github/workflows/security-audit.yml): cargo-deny adds license-policy
+# enforcement, banned/duplicate-dependency visibility, and source-registry
+# pinning that advisory scanning cannot provide.
+#
+# License policy:
+#   - saorsa-core itself is AGPL-3.0 (see [package].license).
+#   - Permissive licenses (MIT/Apache/BSD/ISC/...) accepted for dependencies.
+#   - MPL-2.0 accepted (weak copyleft, file-scoped).
+#   - No GPL/AGPL/LGPL is required by any *dependency* in the current tree:
+#     saorsa-transport and saorsa-pqc publish as `MIT OR Apache-2.0`, so the
+#     only AGPL-3.0 in the graph is saorsa-core's own crate (allowed explicitly
+#     below). Introducing an (A)GPL/LGPL dependency should be a deliberate
+#     decision that updates this allow-list.
+#   - The allow-list is scoped to the licenses actually present in this tree
+#     (verified with `cargo deny check licenses`), so a newly-introduced license
+#     fails the gate and gets a deliberate review. `ring` and `aws-lc-sys` both
+#     publish valid SPDX `license` fields here (`Apache-2.0 AND ISC` and an
+#     ISC/Apache-2.0/MIT/BSD-3-Clause expression), so no `[[licenses.clarify]]`
+#     override is required.
+#
+# Source policy:
+#   - crates.io registry only. The current tree has no git sources.
+
+[graph]
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-apple-darwin" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "aarch64-unknown-linux-gnu" },
+    { triple = "aarch64-apple-darwin" },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    # saorsa-core's own license.
+    "AGPL-3.0",
+
+    # Permissive OSS licenses actually present in this dependency tree.
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# Duplicate versions are visibility-only for now (the tree carries the usual
+# handful); escalate to "deny" once deduplicated. Wildcards are left permissive
+# because some transitive manifests use `*`; the repo's own manifest pins
+# exact/caret ranges.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Each ignore MUST carry a written reason. These are unmaintained-only notices
+# on transitive crates that saorsa-core does not select directly and cannot
+# currently move off.
+#
+# The live *vulnerability* RUSTSEC-2026-0204 (crossbeam-epoch < 0.9.20, pulled
+# via saorsa-pqc -> rayon) is deliberately NOT waived here: it should be fixed
+# with a one-line `cargo update -p crossbeam-epoch --precise 0.9.20`, matching
+# the fix applied to the other WithAutonomi crates. Advisories are not part of
+# the per-PR gate below (they overlap the scheduled `cargo audit`); this list
+# keeps a manual/scheduled `cargo deny check advisories` honest.
+ignore = [
+    # atomic-polyfill: unmaintained; transitive via postcard -> heapless 0.7.
+    "RUSTSEC-2023-0089",
+    # rustls-pemfile: unmaintained (functionality folded into rustls-pki-types
+    # upstream); transitive via the saorsa-transport TLS stack.
+    "RUSTSEC-2025-0134",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
