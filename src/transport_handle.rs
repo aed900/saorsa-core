@@ -29,6 +29,7 @@ use crate::network::{
     RequestResponseEnvelope, WireMessage, broadcast_event, normalize_wildcard_to_loopback,
     parse_protocol_message, register_new_channel,
 };
+use crate::rate_limit::{Engine, EngineConfig};
 use crate::reachability::{RelaySessionEstablishError, RelaySessionEstablisher};
 use crate::transport::external_addresses::ExternalAddresses;
 use crate::transport::saorsa_transport_adapter::{
@@ -2303,12 +2304,34 @@ impl TransportHandle {
         // routing to the other healthy shards. The dispatcher only exits
         // when its upstream channel closes (i.e. transport shutdown).
         let drop_counter = Arc::new(AtomicU64::new(0));
+        let rate_drop_counter = Arc::new(AtomicU64::new(0));
+        let msg_rate_engine = build_msg_rate_engine();
         handles.push(tokio::spawn(async move {
             info!(
                 "Message dispatcher loop started (sharded across {} consumers)",
                 MESSAGE_DISPATCH_SHARDS
             );
             while let Some((from_addr, bytes)) = upstream_rx.recv().await {
+                // Per-source inbound message-rate limit: a single source
+                // flooding at line rate must not monopolise its shard
+                // consumer's pre-decode CPU (postcard decode + map lookups per
+                // message) or starve honest peers hashed to the same shard.
+                // Keyed on the source address so the decision is isolated per
+                // source and never touches another peer's budget. Dropped
+                // messages are counted and coalesce-logged like shard-full drops.
+                if let Some(engine) = msg_rate_engine.as_ref()
+                    && !engine.try_consume_key(&from_addr)
+                {
+                    let prev = rate_drop_counter.fetch_add(1, Ordering::Relaxed);
+                    if prev.is_multiple_of(SHARD_DROP_LOG_INTERVAL) {
+                        warn!(
+                            from = %from_addr,
+                            total_rate_drops = prev + 1,
+                            "Dispatcher dropped inbound message: per-source message-rate limit exceeded"
+                        );
+                    }
+                    continue;
+                }
                 let shard_idx = shard_index_for_addr(&from_addr);
                 match shard_txs[shard_idx].try_send((from_addr, bytes)) {
                     Ok(()) => {}
@@ -2529,6 +2552,17 @@ const MIN_SHARD_CHANNEL_CAPACITY: usize = 16;
 /// logged so the operator sees the onset.
 const SHARD_DROP_LOG_INTERVAL: u64 = 64;
 
+/// Default per-source inbound message-rate limit (messages/second), applied by
+/// the dispatcher before a message is handed to a shard consumer. Generous
+/// enough for legitimate bursts (batched chunk requests, DHT lookups) while
+/// bounding the pre-decode CPU one flooding source can spend. Override with the
+/// [`MSG_RATE_LIMIT_ENV`] env var; `0` disables the limiter.
+const MSG_RATE_LIMIT_PER_SEC_DEFAULT: u32 = 500;
+
+/// Env var overriding [`MSG_RATE_LIMIT_PER_SEC_DEFAULT`]. Value `0` disables the
+/// per-source message-rate limiter (e.g. for loopback/load-test environments).
+const MSG_RATE_LIMIT_ENV: &str = "SAORSA_MSG_RATE_LIMIT";
+
 /// Pick the dispatch shard for an inbound message.
 ///
 /// Hashes by `IpAddr` (not full `SocketAddr`) so a peer re-connecting from
@@ -2549,6 +2583,32 @@ fn shard_index_for_addr(addr: &SocketAddr) -> usize {
 
 fn canonical_channel_id(addr: SocketAddr) -> String {
     saorsa_transport::shared::normalize_socket_addr(addr).to_string()
+}
+
+/// Build the per-source inbound message-rate limiter from env/config.
+///
+/// Returns `None` when the limiter is disabled (`SAORSA_MSG_RATE_LIMIT=0`).
+/// The engine is keyed on the source [`SocketAddr`] so each source's budget is
+/// isolated: a flooding source can exhaust only its own tokens and can never
+/// deny slots to honest peers (the same per-source-fairness principle the
+/// replication path already applies to inbound sync hints). The underlying
+/// [`Engine`] LRU-bounds its keyed map, so the limiter cannot itself be turned
+/// into a memory-exhaustion vector by source-address churn.
+fn build_msg_rate_engine() -> Option<Arc<Engine<SocketAddr>>> {
+    let limit = std::env::var(MSG_RATE_LIMIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(MSG_RATE_LIMIT_PER_SEC_DEFAULT);
+    if limit == 0 {
+        info!("Per-source inbound message-rate limiter disabled ({MSG_RATE_LIMIT_ENV}=0)");
+        return None;
+    }
+    info!("Per-source inbound message-rate limiter: {limit} msg/s per source");
+    Some(Arc::new(Engine::new(EngineConfig {
+        window: Duration::from_secs(1),
+        max_requests: limit,
+        burst_size: limit,
+    })))
 }
 
 // ============================================================================
@@ -3001,6 +3061,79 @@ mod proven_externals_tests {
         assert!(
             external_meets_proof_threshold(mapped, &proven),
             "lookup via IPv4-mapped IPv6 must normalize to the v4 entry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod msg_rate_limit_tests {
+    use super::*;
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().expect("test socket addr")
+    }
+
+    /// A flooding source must exhaust only its own per-source budget and must
+    /// never deny slots to an honest source (which would, in the dispatcher,
+    /// be hashed to the same shard). This proves the fairness property the
+    /// dispatcher relies on: the per-source decision is delegated to
+    /// [`Engine::try_consume_key`], keyed on the source address, so budgets are
+    /// isolated per source.
+    #[test]
+    fn per_source_flood_does_not_starve_honest_source() {
+        let limit = 50u32;
+        let engine: Engine<SocketAddr> = Engine::new(EngineConfig {
+            window: Duration::from_secs(1),
+            max_requests: limit,
+            burst_size: limit,
+        });
+        let flooder = sa("203.0.113.1:9000");
+        let honest = sa("198.51.100.2:9000");
+
+        // Flooder sends far more than its budget in a tight burst; only up to
+        // ~`limit` are admitted, the rest denied.
+        let mut flooder_allowed = 0usize;
+        for _ in 0..(limit as usize * 20) {
+            if engine.try_consume_key(&flooder) {
+                flooder_allowed += 1;
+            }
+        }
+        assert!(
+            flooder_allowed < limit as usize * 20,
+            "flooder must be rate-limited, admitted {flooder_allowed}"
+        );
+
+        // Honest traffic below the limit is fully admitted — the flood never
+        // consumed the honest source's separate budget.
+        for i in 0..(limit as usize) {
+            assert!(
+                engine.try_consume_key(&honest),
+                "honest source message {i} must be admitted despite the flood"
+            );
+        }
+    }
+
+    /// A sustained burst above the burst size sees denials (token bucket
+    /// engaged), while at least the initial burst is admitted.
+    #[test]
+    fn per_source_burst_above_limit_is_denied() {
+        let limit = 10u32;
+        let engine: Engine<SocketAddr> = Engine::new(EngineConfig {
+            window: Duration::from_secs(1),
+            max_requests: limit,
+            burst_size: limit,
+        });
+        let src = sa("203.0.113.7:9000");
+        let mut allowed = 0usize;
+        for _ in 0..(limit as usize * 5) {
+            if engine.try_consume_key(&src) {
+                allowed += 1;
+            }
+        }
+        assert!(allowed >= 1, "at least the initial burst is admitted");
+        assert!(
+            allowed < limit as usize * 5,
+            "a sustained burst above the limit must see denials, admitted {allowed}"
         );
     }
 }
